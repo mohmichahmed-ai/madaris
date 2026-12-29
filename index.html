@@ -81,6 +81,8 @@ td.failcell{color:var(--bad);font-weight:800}
 tr:nth-child(even) td.stickycol{background:var(--rowalt)}
 .installBtn{width:100%;margin-top:10px;background:#fff;color:#0b4f46}
 #printSheet{display:none}
+#loading{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:18px;text-align:center}
+#loading .lockcard{max-width:420px}
 @media(max-width:820px){
  #app{flex-direction:column}
  aside{width:100%;height:auto;position:static;padding:12px}
@@ -106,6 +108,7 @@ tr:nth-child(even) td.stickycol{background:var(--rowalt)}
 </style>
 </head>
 <body>
+<div id="loading"><div class="lockcard"><h1>🏫 تطبيق إدارة المدارس</h1><p class="muted">جارٍ تحميل بيانات مدرستك من هذا الجهاز…</p></div></div>
 <div id="lock" style="display:none"></div>
 <div id="app" style="display:none">
   <aside>
@@ -283,12 +286,118 @@ function defaultState(){return{
   activation:null,settings:{pinHash:"",lastBackup:"",createdAt:today()}
 };}
 let S = defaultState();
-function loadState(){
-  try{const raw=localStorage.getItem(LS_KEY);if(raw){S=migrateState(JSON.parse(raw));}}catch(e){}
+/* ===== التخزين المحلي: IndexedDB (مساحة كبيرة) مع ترحيل آمن من localStorage =====
+   البيانات كلها في IndexedDB على الجهاز نفسه (مئات الميجا عادة حسب مساحة الجهاز)،
+   بدل حد localStorage البالغ نحو 5 م.ب. رمز الجهاز والوضع الليلي فقط يبقيان في
+   localStorage لصغرهما ولحاجتهما المتزامنة. عند أول فتح بعد التحديث تُنسخ البيانات
+   القديمة إلى IndexedDB وتُتحقق بالقراءة الراجعة قبل اعتمادها، ولا تُمسح النسخة
+   القديمة إلا بعد نجاح الترحيل والتحقق؛ وعند أي فشل يرجع التطبيق للبيانات القديمة
+   ويكمل الحفظ فيها. مسح «بيانات الموقع» من المتصفح يمسح المخزنين معًا. */
+const IDB_NAME="schoolManagementLocal",IDB_STORE="kv",IDB_KEY="stateV1";
+let storageMode="indexeddb",saveTimer=null,pendingSave=null,saveChain=Promise.resolve();
+let lastStateBytes=0,storageEstimate=null,saveErrorShown=false;
+function stateBytes(json){try{return new TextEncoder().encode(json).length;}catch(e){return json.length;}}
+function fmtBytes(n){
+  n=Number(n)||0;
+  if(n>=1024*1024*1024)return (n/1024/1024/1024).toFixed(2)+" ج.ب";
+  if(n>=1024*1024)return (n/1024/1024).toFixed(1)+" م.ب";
+  return Math.max(1,Math.round(n/1024))+" ك.ب";
+}
+function idbOpen(){
+  return new Promise((resolve,reject)=>{
+    if(typeof indexedDB==="undefined"||!indexedDB){reject(new Error("IndexedDB غير متاح"));return;}
+    const req=indexedDB.open(IDB_NAME,1);
+    req.onupgradeneeded=()=>{const db=req.result;
+      if(!db.objectStoreNames.contains(IDB_STORE))db.createObjectStore(IDB_STORE);};
+    req.onsuccess=()=>resolve(req.result);
+    req.onerror=()=>reject(req.error||new Error("تعذّر فتح IndexedDB"));
+    req.onblocked=()=>reject(new Error("IndexedDB محجوب بنسخة أخرى من التطبيق"));
+  });
+}
+async function idbGet(key){
+  const db=await idbOpen();
+  try{
+    return await new Promise((resolve,reject)=>{
+      const req=db.transaction(IDB_STORE,"readonly").objectStore(IDB_STORE).get(key);
+      req.onsuccess=()=>resolve(req.result);
+      req.onerror=()=>reject(req.error);
+    });
+  }finally{try{db.close();}catch(e){}}
+}
+async function idbPut(key,value){
+  const db=await idbOpen();
+  try{
+    await new Promise((resolve,reject)=>{
+      const tx=db.transaction(IDB_STORE,"readwrite");
+      tx.objectStore(IDB_STORE).put(value,key);
+      tx.oncomplete=()=>resolve();
+      tx.onerror=()=>reject(tx.error);
+      tx.onabort=()=>reject(tx.error||new Error("أُلغيت عملية الحفظ"));
+    });
+  }finally{try{db.close();}catch(e){}}
+}
+async function loadState(){
+  let lsRaw=null;
+  try{lsRaw=localStorage.getItem(LS_KEY);}catch(e){}
+  try{
+    const rec=await idbGet(IDB_KEY);
+    if(rec&&rec.state&&typeof rec.state==="object"){
+      S=migrateState(rec.state);storageMode="indexeddb";
+      lastStateBytes=stateBytes(JSON.stringify(S));
+      if(lsRaw){try{localStorage.removeItem(LS_KEY);}catch(e){}}
+      return;
+    }
+    if(lsRaw){
+      const migrated=migrateState(JSON.parse(lsRaw));
+      const json=JSON.stringify(migrated);
+      await idbPut(IDB_KEY,{savedAt:new Date().toISOString(),state:migrated});
+      const back=await idbGet(IDB_KEY);
+      if(!back||JSON.stringify(back.state)!==json)throw new Error("فشل التحقق من ترحيل البيانات");
+      S=migrated;storageMode="indexeddb";lastStateBytes=stateBytes(json);
+      try{localStorage.removeItem(LS_KEY);}catch(e){}
+      return;
+    }
+    storageMode="indexeddb";
+  }catch(e){
+    storageMode="localstorage";
+    if(lsRaw){try{S=migrateState(JSON.parse(lsRaw));lastStateBytes=stateBytes(lsRaw);}catch(e2){}}
+  }
 }
 function saveState(){
-  try{localStorage.setItem(LS_KEY,JSON.stringify(S));return true;}
-  catch(e){alert("⚠️ امتلأت مساحة التخزين المحلية في المتصفح. صدّر نسخة احتياطية الآن، ثم احذف بعض الوثائق الكبيرة أو الصور.");return false;}
+  const json=JSON.stringify(S);
+  lastStateBytes=stateBytes(json);
+  if(storageMode!=="indexeddb"){
+    try{localStorage.setItem(LS_KEY,json);return true;}
+    catch(e){alert("⚠️ امتلأت مساحة التخزين المحلية في المتصفح. صدّر نسخة احتياطية الآن، ثم احذف بعض الوثائق الكبيرة أو الصور.");return false;}
+  }
+  pendingSave=json;
+  if(saveTimer)clearTimeout(saveTimer);
+  saveTimer=setTimeout(()=>{flushSave();},150);
+  return true;
+}
+function flushSave(){
+  if(saveTimer){clearTimeout(saveTimer);saveTimer=null;}
+  if(!pendingSave)return saveChain;
+  const json=pendingSave;pendingSave=null;
+  saveChain=saveChain.then(async()=>{
+    try{
+      await idbPut(IDB_KEY,{savedAt:new Date().toISOString(),state:JSON.parse(json)});
+      saveErrorShown=false;
+    }catch(e){
+      if(!pendingSave)pendingSave=json;
+      if(!saveErrorShown){saveErrorShown=true;
+        alert("⚠️ تعذّر حفظ آخر تعديل في تخزين المتصفح. صدّر نسخة احتياطية الآن من قسم النسخ الاحتياطي حتى لا تضيع بياناتك، ثم أعد فتح التطبيق.");}
+    }
+  });
+  return saveChain;
+}
+async function refreshStorageEstimate(){
+  try{
+    if(typeof navigator!=="undefined"&&navigator.storage&&navigator.storage.estimate){
+      storageEstimate=await navigator.storage.estimate();
+      document.querySelectorAll(".storageInfo").forEach(el=>{el.textContent=storageUsage();});
+    }
+  }catch(e){}
 }
 function deviceId(){
   let d=localStorage.getItem(LS_DEVICE);
@@ -297,8 +406,11 @@ function deviceId(){
 }
 const deviceCode = () => deviceId().match(/.{4}/g).join("-");
 function storageUsage(){
-  let n=0;try{n=(localStorage.getItem(LS_KEY)||"").length;}catch(e){}
-  return (n/1024).toFixed(0)+" ك.ب من نحو 5 م.ب متاحة تقريبًا في المتصفح";
+  const used="بيانات التطبيق نحو "+fmtBytes(lastStateBytes);
+  if(storageMode!=="indexeddb")return used+" (تخزين احتياطي محدود بنحو 5 م.ب)";
+  if(storageEstimate&&storageEstimate.quota)
+    return used+" — مساحة هذا الموقع في المتصفح نحو "+fmtBytes(storageEstimate.quota)+" (IndexedDB)";
+  return used+" في IndexedDB (مساحة كبيرة حسب مساحة الجهاز)";
 }
 /* ===== حماية الإلغاء =====
    قائمة إلغاء مضمّنة في التطبيق: لإلغاء كود محدد أضف رقمه التسلسلي (serial)
@@ -747,7 +859,13 @@ function printAttendance(){
 }
 
 /* ===== شؤون الطلاب ===== */
-let editingStudent=null, studentTab="list", studentSearch="", studentClassFilter="";
+let editingStudent=null, studentTab="list", studentSearch="", studentClassFilter="", studentPage=1;
+const STUDENT_PAGE_SIZE=50;
+function paginateStudents(list,page){
+  const pages=Math.max(1,Math.ceil(list.length/STUDENT_PAGE_SIZE));
+  const p=Math.min(Math.max(1,parseInt(page)||1),pages);
+  return{page:p,pages,total:list.length,items:list.slice((p-1)*STUDENT_PAGE_SIZE,p*STUDENT_PAGE_SIZE)};
+}
 function vStudents(){
   return `<h2 class="page">🎒 شؤون الطلاب</h2>
   <div class="tabs">
@@ -768,22 +886,29 @@ function afterStudents(){
   else if(studentTab==="hand")area.innerHTML=handHtml();
 }
 function studentListHtml(){
-  let list=S.students.filter(s=>(!studentClassFilter||s.classId===studentClassFilter)&&
+  const list=S.students.filter(s=>(!studentClassFilter||s.classId===studentClassFilter)&&
     (!studentSearch||s.name.includes(studentSearch)||(s.national||"").includes(studentSearch)||(s.guardianPhone||"").includes(studentSearch)));
+  const pg=paginateStudents(list,studentPage);studentPage=pg.page;
+  const from=pg.total?(pg.page-1)*STUDENT_PAGE_SIZE+1:0,to=(pg.page-1)*STUDENT_PAGE_SIZE+pg.items.length;
   return `<div class="card"><div class="grid g3">
-    <div class="field"><label>بحث بالاسم أو الرقم الوطني أو الهاتف</label><input value="${esc(studentSearch)}" oninput="studentSearch=this.value;afterStudents();const i=this;i.focus();i.setSelectionRange(i.value.length,i.value.length)"></div>
-    <div class="field"><label>تصفية بالفصل</label><select onchange="studentClassFilter=this.value;afterStudents()"><option value="">كل الفصول</option>${S.classes.map(c=>`<option value="${c.id}" ${studentClassFilter===c.id?"selected":""}>${esc(classLabel(c))}</option>`).join("")}</select></div>
+    <div class="field"><label>بحث بالاسم أو الرقم الوطني أو الهاتف</label><input id="studentSearchInput" value="${esc(studentSearch)}" oninput="studentSearch=this.value;studentPage=1;afterStudents();const i=document.querySelector('#studentSearchInput');if(i){i.focus();i.setSelectionRange(i.value.length,i.value.length)}"></div>
+    <div class="field"><label>تصفية بالفصل</label><select onchange="studentClassFilter=this.value;studentPage=1;afterStudents()"><option value="">كل الفصول</option>${S.classes.map(c=>`<option value="${c.id}" ${studentClassFilter===c.id?"selected":""}>${esc(classLabel(c))}</option>`).join("")}</select></div>
     <div class="field"><label>&nbsp;</label><button class="ghost" onclick="printStudents()">🖨️ طباعة القائمة</button></div>
   </div>
-  <p class="muted">المعروض: ${list.length} من ${S.students.length} طالب — مساحة التخزين المحلية: ${storageUsage()}</p>
-  ${list.length?`<div class="tblwrap"><table><tr><th>الاسم رباعيًا</th><th>الفصل</th><th>السكن</th><th>ولي الأمر وهاتفه</th><th>الأم وهاتفها</th><th>الوثائق</th><th>إجراءات</th></tr>
-    ${list.map(s=>`<tr><td><b>${esc(s.name)}</b>${s.national?`<br><span class="muted">رقم وطني: ${esc(s.national)}</span>`:""}</td>
+  <p class="muted">المطابق: ${pg.total} من ${S.students.length} طالب${pg.total?` — المعروض الآن ${from}–${to} (صفحة ${pg.page} من ${pg.pages})`:""} — <span class="storageInfo">${storageUsage()}</span></p>
+  ${pg.items.length?`<div class="tblwrap"><table><tr><th>الاسم رباعيًا</th><th>الفصل</th><th>السكن</th><th>ولي الأمر وهاتفه</th><th>الأم وهاتفها</th><th>الوثائق</th><th>إجراءات</th></tr>
+    ${pg.items.map(s=>`<tr><td><b>${esc(s.name)}</b>${s.national?`<br><span class="muted">رقم وطني: ${esc(s.national)}</span>`:""}</td>
     <td>${esc(classLabel(classById(s.classId)))}</td><td>${esc(s.residence||"—")}</td>
     <td>${esc(s.guardian||"—")}<br><span dir="ltr">${esc(s.guardianPhone||"")}</span></td>
     <td>${esc(s.mother||"—")}<br><span dir="ltr">${esc(s.motherPhone||"")}</span></td>
     <td>${(s.documents||[]).length} وثيقة</td>
     <td><div class="row"><button class="ghost small" onclick="editingStudent='${s.id}';studentTab='add';renderView()">تحرير ووثائق</button>
-    <button class="danger small" onclick="deleteStudent('${s.id}')">حذف</button></div></td></tr>`).join("")}</table></div>`
+    <button class="danger small" onclick="deleteStudent('${s.id}')">حذف</button></div></td></tr>`).join("")}</table></div>
+  ${pg.pages>1?`<div class="row" style="margin-top:12px;justify-content:center">
+    <button class="ghost small" ${pg.page<=1?"disabled":""} onclick="studentPage=${pg.page-1};afterStudents()">⬅️ السابق</button>
+    <span class="muted">صفحة ${pg.page} من ${pg.pages}</span>
+    <button class="ghost small" ${pg.page>=pg.pages?"disabled":""} onclick="studentPage=${pg.page+1};afterStudents()">التالي ➡️</button>
+  </div>`:""}`
   :`<p class="muted">لا يوجد طلاب مطابقون.</p>`}
   </div>`;
 }
@@ -808,7 +933,7 @@ function studentFormHtml(){
   ${e?`<button class="ghost" onclick="editingStudent=null;studentTab='list';renderView()">رجوع للقائمة</button>`:""}</div>
   </div>
   ${e?`<div class="card"><h3>📁 وثائق الطالب: شهادات وأوراق ثبوتية</h3>
-    <p class="muted">الصور تُضغط تلقائيًا قبل الحفظ. ملفات PDF حتى 1.5 م.ب للملف. تذكّر أن التخزين المحلي في المتصفح محدود (نحو 5 م.ب إجمالًا)، فاحتفظ بالأصول الورقية وخذ نسخًا احتياطية دورية.</p>
+    <p class="muted">الصور تُضغط تلقائيًا قبل الحفظ. ملفات PDF حتى 1.5 م.ب للملف. التخزين المحلي الآن في IndexedDB بمساحة كبيرة (مئات الميجا عادة حسب مساحة الجهاز)، لكن مسح «بيانات الموقع» من المتصفح يمسحها، فاحتفظ بالأصول الورقية وخذ نسخًا احتياطية دورية.</p>
     <div class="grid g3">
       <div class="field"><label>نوع الوثيقة</label><select id="doc_type">${["شهادة ميلاد","رقم وطني","شهادة دراسية","صورة شخصية","ورقة ثبوتية","أخرى"].map(t=>`<option>${t}</option>`).join("")}</select></div>
       <div class="field"><label>اختر صورة أو PDF</label><input type="file" id="doc_file" accept="image/*,application/pdf"></div>
@@ -1594,7 +1719,7 @@ function vBackup(){
   return `<h2 class="page">💾 النسخ الاحتياطي والاستيراد</h2>
   ${backupDue()?`<div class="alert a-warn">⏰ حان وقت النسخ الاحتياطي: ${S.settings.lastBackup?"آخر نسخة بتاريخ "+esc(S.settings.lastBackup):"لم تأخذ نسخة بعد"}.</div>`:""}
   <div class="card"><h3>تصدير نسخة احتياطية كاملة</h3>
-    <p class="muted">ملف JSON واحد فيه كل بيانات المدرسة والفصول والموظفين والحضور والتوقيعات والطلاب ووثائقهم والمالية والامتحانات وموادها ودرجات الطلاب ونتائجهم. احفظه في فلاش أو أرسله لنفسك، وكرر ذلك أسبوعيًا على الأقل. مساحة التخزين المحلية الحالية: ${storageUsage()}.</p>
+    <p class="muted">ملف JSON واحد فيه كل بيانات المدرسة والفصول والموظفين والحضور والتوقيعات والطلاب ووثائقهم والمالية والامتحانات وموادها ودرجات الطلاب ونتائجهم. احفظه في فلاش أو أرسله لنفسك، وكرر ذلك أسبوعيًا على الأقل. مساحة التخزين الحالية: <span class="storageInfo">${storageUsage()}</span>. تنبيه: مسح «بيانات الموقع» من المتصفح يمسح بيانات التطبيق كلها، فلا تمسحها دون نسخة احتياطية حديثة.</p>
     <button onclick="exportBackup()">⬇️ تنزيل النسخة الاحتياطية</button>
     <p class="muted">آخر نسخة احتياطية: ${S.settings.lastBackup?esc(S.settings.lastBackup):"لا توجد بعد"}</p>
   </div>
@@ -1641,16 +1766,24 @@ function toggleTheme(){
 }
 
 /* ===== البدء ===== */
-function init(){
-  loadState();deviceId();applyTheme();registerServiceWorker();updateInstallButtons();
+async function init(){
+  applyTheme();
+  await loadState();
+  deviceId();registerServiceWorker();updateInstallButtons();
   const dl=$("#nameSuggestions");
   if(dl)dl.innerHTML=SUDAN_NAMES.map(n=>`<option value="${n}">`).join("");
+  const loading=$("#loading");if(loading)loading.style.display="none";
   enterApp();
+  refreshStorageEstimate();
+  try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();}catch(e){}
 }
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden")flushSave();});
+window.addEventListener("pagehide",()=>{flushSave();});
 document.addEventListener("DOMContentLoaded",init);
 window.__schoolAppTest={verifyActivationCode,splitInstallments,parseDelimited,validatePhone,setSeat,bulkAddStudents,
   computeStudentResult,rankResults,validateGradeInput,gradeBand,parseGradesImport,migrateState,defaultSubjects,defaultGradeBands,
-  getState:()=>S,setState:s=>{S=migrateState(s);},deviceId,activationValid,activationRevoked,REVOKED_SERIALS,REVOKED_DEVICES,REVOKED_DEVICE_EXPIRY,toggleTheme,applyTheme};
+  getState:()=>S,setState:s=>{S=migrateState(s);},deviceId,activationValid,activationRevoked,REVOKED_SERIALS,REVOKED_DEVICES,REVOKED_DEVICE_EXPIRY,toggleTheme,applyTheme,
+  loadState,saveState,flushSave,paginateStudents,storageUsage,getStorageMode:()=>storageMode};
 </script>
 </body>
 </html>
