@@ -300,6 +300,28 @@ function storageUsage(){
   let n=0;try{n=(localStorage.getItem(LS_KEY)||"").length;}catch(e){}
   return (n/1024).toFixed(0)+" ك.ب من نحو 5 م.ب متاحة تقريبًا في المتصفح";
 }
+/* ===== حماية الإلغاء =====
+   قائمة إلغاء مضمّنة في التطبيق: لإلغاء كود محدد أضف رقمه التسلسلي (serial)
+   إلى REVOKED_SERIALS، أو أضف {device,expiry} إلى REVOKED_DEVICE_EXPIRY لإلغاء
+   كود جهاز بعينه بانتهاء بعينه دون حظر الجهاز كله (فيعمل كود صحيح لاحق بانتهاء
+   مختلف)، أو رمز الجهاز إلى REVOKED_DEVICES لحظر الجهاز كاملًا، ثم انشر تحديثًا.
+   يسري الإلغاء عندما تفتح المدرسة التطبيق متصلة فيصلها التحديث؛
+   النسخة دون إنترنت تكمل حتى انتهاء التفعيل (حدّ النظام دون خادم).
+   الإلغاء يقفل التفعيل فقط ولا يحذف أي بيانات. */
+const REVOKED_SERIALS=[];
+const REVOKED_DEVICES=[];
+const REVOKED_DEVICE_EXPIRY=[{device:"0404B712DD42EC12",expiry:"2027-12-29"}];
+function activationRevoked(payload){
+  if(!payload)return false;
+  const serial=String(payload.serial||"").trim().toUpperCase();
+  if(serial&&REVOKED_SERIALS.map(s=>String(s).trim().toUpperCase()).includes(serial))return true;
+  const dev=String(payload.device||"").replace(/[-\s]/g,"").toUpperCase();
+  if(dev&&REVOKED_DEVICES.map(d=>String(d).replace(/[-\s]/g,"").toUpperCase()).includes(dev))return true;
+  const expiry=String(payload.expiry||"").trim();
+  if(dev&&expiry&&REVOKED_DEVICE_EXPIRY.some(r=>String(r.device||"").replace(/[-\s]/g,"").toUpperCase()===dev&&String(r.expiry||"").trim()===expiry))return true;
+  return false;
+}
+const REVOKED_MSG="أُلغي هذا التفعيل من المطوّر. بيانات مدرستك محفوظة كما هي ولم تُحذف؛ تواصل مع المطوّر لإصدار كود جديد.";
 async function verifyActivationCode(code){
   code=String(code||"").trim().replace(/\s+/g,"");
   const parts=code.split(".");
@@ -310,12 +332,14 @@ async function verifyActivationCode(code){
   const ok=await crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},key,b64urlDecode(parts[1]),new TextEncoder().encode(parts[0]));
   if(!ok)throw new Error("توقيع الكود غير صحيح. تأكد أن الكود صادر من المطوّر لهذه النسخة.");
   if(payload.device!==deviceId())throw new Error("هذا الكود صادر لجهاز آخر. أرسل «رمز الجهاز» الظاهر هنا للمطوّر ليصدر كودًا لهذا الجهاز.");
+  if(activationRevoked(payload))throw new Error(REVOKED_MSG);
   if(payload.type==="temp"&&payload.expiry&&today()>payload.expiry)throw new Error("انتهى هذا التفعيل المؤقت بتاريخ "+payload.expiry+". تواصل مع المطوّر للتجديد.");
   return payload;
 }
 function activationValid(){
   const a=S.activation;if(!a||!a.payload)return false;
   if(a.payload.device!==deviceId())return false;
+  if(activationRevoked(a.payload))return false;
   if(a.payload.type==="temp"&&a.payload.expiry&&today()>a.payload.expiry)return false;
   return true;
 }
@@ -366,6 +390,7 @@ function registerServiceWorker(){
 function showLock(){
   $("#app").style.display="none";const lock=$("#lock");lock.style.display="flex";
   const expired=S.activation&&S.activation.payload&&S.activation.payload.type==="temp"&&today()>(S.activation.payload.expiry||"");
+  const revoked=S.activation&&S.activation.payload&&activationRevoked(S.activation.payload);
   if(activationValid()&&S.settings.pinHash&&sessionStorage.getItem("schoolUnlocked")!=="1"){
     lock.innerHTML=`<div class="lockcard"><button class="themeToggle ghost small" onclick="toggleTheme()" style="float:left">🌙 الوضع الليلي</button><button class="installBtn ghost small" onclick="clickInstall()" style="float:left;margin-left:6px;width:auto">📲 تثبيت التطبيق</button><h1>🔒 ${esc(S.school.name||"تطبيق إدارة المدارس")}</h1>
     <p class="muted" style="text-align:center">أدخل الرقم السري للمدير للمتابعة.</p>
@@ -380,7 +405,8 @@ function showLock(){
   lock.innerHTML=`<div class="lockcard"><button class="themeToggle ghost small" onclick="toggleTheme()" style="float:left">🌙 الوضع الليلي</button><button class="installBtn ghost small" onclick="clickInstall()" style="float:left;margin-left:6px;width:auto">📲 تثبيت التطبيق</button>
     <h1>🏫 تطبيق إدارة المدارس</h1>
     <p class="muted" style="text-align:center">النسخة المحلية — تعمل دون إنترنت، وبيانات مدرستك محفوظة في هذا الجهاز فقط.</p>
-    ${expired?`<div class="alert a-bad">⏰ انتهى التفعيل المؤقت بتاريخ ${esc(S.activation.payload.expiry)}. بياناتك محفوظة كما هي ولم تُحذف؛ أدخل كود تجديد جديد للمتابعة.</div>`:""}
+    ${revoked?`<div class="alert a-bad">⛔ ${REVOKED_MSG}</div>`:""}
+    ${!revoked&&expired?`<div class="alert a-bad">⏰ انتهى التفعيل المؤقت بتاريخ ${esc(S.activation.payload.expiry)}. بياناتك محفوظة كما هي ولم تُحذف؛ أدخل كود تجديد جديد للمتابعة.</div>`:""}
     <div class="grid g2">
       <div class="field"><label>اسم المدرسة</label><input id="lockSchoolName" value="${esc(name)}" placeholder="مثال: مدرسة النور الثانوية"></div>
       <div class="field"><label>المرحلة</label><select id="lockStage">${STAGES.map(s=>`<option ${s===stage?"selected":""}>${s}</option>`).join("")}</select></div>
@@ -508,7 +534,7 @@ function vSchool(){
   </div>
   <div class="card"><h3>🔑 التفعيل</h3>
     <p class="muted">حالة التفعيل: ${a.type==="perm"?'<span class="badge b-ok">دائم</span>':'<span class="badge b-warn">مؤقت حتى '+esc(a.expiry)+'</span>'}
-    ${a.school?"— صادر باسم: "+esc(a.school):""}<br>رمز هذا الجهاز: <b dir="ltr">${deviceCode()}</b></p>
+    ${a.school?"— صادر باسم: "+esc(a.school):""}<br>رمز هذا الجهاز: <b dir="ltr">${deviceCode()}</b>${a.serial?`<br>الرقم التسلسلي للكود: <b dir="ltr">${esc(a.serial)}</b>`:""}</p>
     <div class="field"><label>إدخال كود تجديد جديد</label><textarea id="renewCode" rows="2" dir="ltr" style="text-align:left" placeholder="الصق كود التجديد هنا"></textarea></div>
     <div id="renewMsg"></div>
     <div class="row"><button onclick="renewActivation()">تجديد التفعيل</button>
@@ -1624,7 +1650,7 @@ function init(){
 document.addEventListener("DOMContentLoaded",init);
 window.__schoolAppTest={verifyActivationCode,splitInstallments,parseDelimited,validatePhone,setSeat,bulkAddStudents,
   computeStudentResult,rankResults,validateGradeInput,gradeBand,parseGradesImport,migrateState,defaultSubjects,defaultGradeBands,
-  getState:()=>S,setState:s=>{S=migrateState(s);},deviceId,activationValid,toggleTheme,applyTheme};
+  getState:()=>S,setState:s=>{S=migrateState(s);},deviceId,activationValid,activationRevoked,REVOKED_SERIALS,REVOKED_DEVICES,REVOKED_DEVICE_EXPIRY,toggleTheme,applyTheme};
 </script>
 </body>
 </html>
